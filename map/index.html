@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Upper South Waziristan – GIS Map</title>
+<link rel="stylesheet" href="lib/leaflet.css">
+<script src="lib/leaflet.js"></script>
+<style>
+  html, body { margin: 0; height: 100%; font-family: system-ui, Segoe UI, sans-serif; }
+  #map { position: absolute; inset: 0; }
+  .panel { background: rgba(255,255,255,.95); padding: 10px 12px; border-radius: 8px;
+           box-shadow: 0 1px 6px rgba(0,0,0,.25); font-size: 12.5px; line-height: 1.45; max-height: 70vh; overflow:auto; }
+  .panel h3 { margin: 0 0 6px; font-size: 15px; }
+  .panel h4 { margin: 8px 0 2px; font-size: 12px; color:#444; text-transform: uppercase; letter-spacing:.04em; }
+  .panel .stats { color: #555; }
+  .sw { display: inline-block; width: 26px; height: 12px; vertical-align: middle; margin-right: 6px; }
+  .leaflet-popup-content { font-size: 13px; }
+  .leaflet-popup-content table td:first-child { color: #666; padding-right: 8px; vertical-align: top; }
+  .teh-label { background: none; border: none; box-shadow: none; color: #fff; font-weight: 700; font-size: 14px;
+               text-shadow: 0 0 3px #000, 0 0 6px #000; }
+  .place-label { background: rgba(0,0,0,.55); border: none; box-shadow: none; color: #fff; font-size: 11px; padding: 1px 4px; }
+  .place-label:before { display: none; }
+  .drill-label { background: rgba(0,0,0,.65); border: none; color: #fff; font-weight: 700; font-size: 14px; text-align: center; padding: 4px 8px; }
+  .drill-label small { font-weight: 400; color: #ffd; }
+  .crumbs { font-size: 14px; }
+  .crumbs a { color: #0066cc; text-decoration: none; }
+  .crumbs a:hover { text-decoration: underline; }
+  .crumbs .hint { color: #777; font-size: 12px; margin-top: 2px; }
+  .leaflet-interactive { cursor: pointer; }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<script>
+const ROAD_STYLE = {
+  trunk:        { color: '#d7301f', weight: 5,   label: 'Trunk' },
+  primary:      { color: '#f16913', weight: 4,   label: 'Primary' },
+  secondary:    { color: '#fdae6b', weight: 3.5, label: 'Secondary' },
+  tertiary:     { color: '#fee08b', weight: 3,   label: 'Tertiary' },
+  unclassified: { color: '#ffffff', weight: 2,   label: 'Unclassified' },
+  residential:  { color: '#d9d9d9', weight: 1.5, label: 'Residential' },
+  track:        { color: '#a0785a', weight: 1.5, dash: '5 4', label: 'Track' },
+  path:         { color: '#8c6d4f', weight: 1,   dash: '2 4', label: 'Path / footway' },
+};
+const roadStyle = h => ROAD_STYLE[h] || (h === 'footway' ? ROAD_STYLE.path : { color: '#bdbdbd', weight: 1.5 });
+const POI_COLOR = { amenity: '#e41a1c', power: '#ffd92f', natural: '#4daf4a', man_made: '#984ea3', aeroway: '#377eb8',
+                    historic: '#a65628', shop: '#f781bf', religion: '#00bcd4', tourism: '#ff7f00' };
+const LANDUSE_COLOR = { residential: '#e78ac3', farmland: '#a6d854', forest: '#1b7837', cemetery: '#999999',
+                        commercial: '#fc8d62', military: '#b2182b' };
+const TEH_COLOR = { Serwekai: '#66c2a5', Tiarza: '#fc8d62', Ladha: '#8da0cb', Makin: '#e5c494' };
+
+const osm = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; OpenStreetMap contributors' });
+const sat = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', { maxZoom: 19, attribution: 'Imagery &copy; Esri' });
+const topo = L.tileLayer('https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png', { maxZoom: 17, attribution: '&copy; OpenStreetMap contributors, SRTM | &copy; OpenTopoMap' });
+const map = L.map('map', { layers: [sat], preferCanvas: true });
+
+const SKIP = new Set(['name_local']);
+function popup(p, title) {
+  const rows = [];
+  if (p.name) rows.push(['Name', p.name]);
+  if (p.name_local && p.name_local !== p.name) rows.push(['Local name', p.name_local]);
+  for (const [k, v] of Object.entries(p)) {
+    if (v === '' || v === null || k === 'name' || SKIP.has(k) || k === 'osm_id' || k === 'osm_type') continue;
+    rows.push([k, k === 'length_km' ? (+v).toFixed(2) + ' km' : v]);
+  }
+  if (p.osm_id) rows.push(['OSM', `<a href="https://www.openstreetmap.org/${p.osm_type || 'way'}/${p.osm_id}" target="_blank">${p.osm_type || 'way'} ${p.osm_id}</a>`]);
+  return `<b>${title}</b><table>` + rows.map(r => `<tr><td>${r[0]}</td><td>${r[1]}</td></tr>`).join('') + '</table>';
+}
+const bind = title => (f, l) => l.bindPopup(popup(f.properties, typeof title === 'function' ? title(f.properties) : title));
+
+const names = ['pakistan', 'kpk', 'districts', 'tehsils', 'landuse', 'natural', 'other_areas', 'buildings', 'rivers', 'roads', 'power_lines', 'places', 'pois'];
+Promise.all(names.map(n => fetch(`data/${n}.geojson`).then(r => r.json())))
+.then(arr => {
+  const D = Object.fromEntries(names.map((n, i) => [n, arr[i]]));
+  map.createPane('areas').style.zIndex = 390;
+
+  const district = L.geoJSON(D.districts, { style: { color: '#ff00ff', weight: 4, fill: false }, interactive: false });
+
+  const tehsils = L.geoJSON(D.tehsils, {
+    pane: 'areas',
+    style: f => ({ color: '#ffffff', weight: 2, dashArray: '6 4', fillColor: TEH_COLOR[f.properties.tehsil] || '#ccc', fillOpacity: 0.18 }),
+    onEachFeature: (f, l) => {
+      l.bindPopup(popup(f.properties, 'Tehsil'));
+      l.bindTooltip(f.properties.tehsil + ' Tehsil', { permanent: true, direction: 'center', className: 'teh-label' });
+    },
+  });
+
+  const landuse = L.geoJSON(D.landuse, { pane: 'areas',
+    style: f => ({ color: LANDUSE_COLOR[f.properties.type] || '#bbb', weight: 1, fillOpacity: .45 }),
+    onEachFeature: bind(p => 'Land use: ' + p.type) });
+  const natural = L.geoJSON(D.natural, { pane: 'areas',
+    style: f => ({ color: f.properties.type === 'water' ? '#2b8cbe' : '#4d9221', weight: 1, fillOpacity: .5 }),
+    onEachFeature: bind(p => 'Natural: ' + p.type) });
+  const otherAreas = L.geoJSON(D.other_areas, { pane: 'areas',
+    style: { color: '#e41a1c', weight: 2, fillOpacity: .3 }, onEachFeature: bind(p => 'Facility: ' + p.type) });
+  const buildings = L.geoJSON(D.buildings, {
+    style: f => ({ color: f.properties.type === 'school' ? '#e41a1c' : '#ff9e4a', weight: 1, fillOpacity: .8 }),
+    onEachFeature: bind(p => 'Building: ' + p.type) });
+
+  const rivers = L.geoJSON(D.rivers, {
+    style: f => ({ color: '#2b8cbe', weight: f.properties.waterway === 'river' ? 3 : 1.5, opacity: .9 }),
+    onEachFeature: bind(p => 'Waterway: ' + p.waterway) });
+
+  const order = ['path','footway','track','residential','unclassified','tertiary','secondary','primary','trunk'];
+  D.roads.features.sort((a, b) => order.indexOf(a.properties.highway) - order.indexOf(b.properties.highway));
+  const roads = L.geoJSON(D.roads, {
+    style: f => { const s = roadStyle(f.properties.highway); return { color: s.color, weight: s.weight, dashArray: s.dash, opacity: .95 }; },
+    onEachFeature: bind(p => 'Road: ' + p.highway) });
+
+  const power = L.geoJSON(D.power_lines, { style: { color: '#ffd92f', weight: 2, dashArray: '10 4 2 4' }, onEachFeature: bind('Power line') });
+
+  const placeR = { town: 8, village: 5, hamlet: 3.5 };
+  const places = L.geoJSON(D.places, {
+    pointToLayer: (f, ll) => L.circleMarker(ll, { radius: placeR[f.properties.place] || 4, color: '#000', weight: 1, fillColor: '#fff', fillOpacity: 1 }),
+    onEachFeature: (f, l) => {
+      l.bindPopup(popup(f.properties, 'Place: ' + f.properties.place));
+      if (f.properties.name && f.properties.place !== 'county') l.bindTooltip(f.properties.name, { direction: 'right', offset: [6, 0], className: 'place-label', permanent: f.properties.place === 'town' });
+    },
+  });
+
+  const pois = L.geoJSON(D.pois, {
+    pointToLayer: (f, ll) => L.circleMarker(ll, { radius: f.properties.category === 'power' ? 3 : 6, color: '#222', weight: 1,
+      fillColor: POI_COLOR[f.properties.category] || '#666', fillOpacity: .95 }),
+    onEachFeature: bind(p => 'POI: ' + p.category + (p.type ? ' / ' + p.type : '')) });
+
+  const detailLayers = [tehsils, landuse, natural, otherAreas, buildings, rivers, roads, power, district, places, pois];
+
+  // ---------- drill-down: Pakistan -> KPK -> Upper South Waziristan ----------
+  const pakistan = L.geoJSON(D.pakistan, { style: { color: '#00a651', weight: 3, fillColor: '#00a651', fillOpacity: 0.08 }, interactive: false });
+  const kpkOutline = L.geoJSON(D.kpk, { style: { color: '#ffb000', weight: 3, fill: false }, interactive: false });
+  const kpkClick = L.geoJSON(D.kpk, {
+    style: { color: '#ffb000', weight: 3, fillColor: '#ffb000', fillOpacity: 0.35 },
+    onEachFeature: (f, l) => {
+      l.bindTooltip('Khyber Pakhtunkhwa<br><small>click to open</small>', { permanent: true, direction: 'center', className: 'drill-label' });
+      l.on({ click: e => { L.DomEvent.stop(e); setTimeout(() => setLevel(2), 50); }, mouseover: e => e.target.setStyle({ fillOpacity: 0.55 }), mouseout: e => e.target.setStyle({ fillOpacity: 0.35 }) });
+    },
+  });
+  const distClick = L.geoJSON(D.districts, {
+    style: { color: '#ff00ff', weight: 3, fillColor: '#ff00ff', fillOpacity: 0.4 },
+    onEachFeature: (f, l) => {
+      l.bindTooltip('Upper South Waziristan<br><small>click to open</small>', { permanent: true, direction: 'right', offset: [10, 0], className: 'drill-label' });
+      l.on({ click: e => { L.DomEvent.stop(e); if (currentLevel === 2 && !map._flying) setTimeout(() => setLevel(3), 50); }, mouseover: e => e.target.setStyle({ fillOpacity: 0.65 }), mouseout: e => e.target.setStyle({ fillOpacity: 0.4 }) });
+    },
+  });
+  const levelLayers = { 1: [pakistan, kpkClick], 2: [pakistan, kpkOutline, distClick], 3: detailLayers };
+  const allLevelLayers = new Set([pakistan, kpkOutline, kpkClick, distClick, ...detailLayers]);
+
+  const crumbs = L.control({ position: 'topright' });
+  crumbs.onAdd = () => { const d = L.DomUtil.create('div', 'panel crumbs'); L.DomEvent.disableClickPropagation(d); return d; };
+  crumbs.addTo(map);
+  const crumbEl = crumbs.getContainer();
+  crumbEl.addEventListener('click', e => { const lv = e.target.dataset.level; if (lv) setLevel(+lv); });
+
+  let currentLevel = 0;
+  function setLevel(lv) {
+    currentLevel = lv;
+    allLevelLayers.forEach(l => map.removeLayer(l));
+    levelLayers[lv].forEach(l => l.addTo(map));
+    if (lv === 3) { layerCtl.addTo(map); legend.addTo(map); } else { layerCtl.remove(); legend.remove(); }
+    const target = lv === 1 ? pakistan : lv === 2 ? kpkOutline : district;
+    if (map._loaded) { map._flying = true; map.once("moveend", () => setTimeout(() => { map._flying = false; }, 300)); map.flyToBounds(target.getBounds(), { padding: [20, 20], duration: 1.2 }); }
+    else map.fitBounds(target.getBounds(), { padding: [20, 20] });
+    const items = [[1, 'Pakistan'], [2, 'Khyber Pakhtunkhwa'], [3, 'Upper South Waziristan']].slice(0, lv);
+    crumbEl.innerHTML = items.map(([n, t]) => n === lv ? `<b>${t}</b>` : `<a href="#" data-level="${n}">${t}</a>`).join(' &rsaquo; ')
+      + (lv < 3 ? `<div class="hint">${lv === 1 ? 'Click Khyber Pakhtunkhwa' : 'Click Upper South Waziristan'}</div>` : '');
+  }
+
+  // show village labels only when zoomed in
+  const toggleLabels = () => {
+    const z = map.getZoom();
+    places.eachLayer(l => { const t = l.getTooltip(); if (!t) return;
+      if (l.feature.properties.place === 'town') return;
+      if (z >= 12) { if (!t.options.permanent) { l.unbindTooltip(); l.bindTooltip(l.feature.properties.name, { direction: 'right', offset: [6,0], className: 'place-label', permanent: true }).openTooltip(); } }
+      else if (t.options.permanent) { l.unbindTooltip(); l.bindTooltip(l.feature.properties.name, { direction: 'right', offset: [6,0], className: 'place-label' }); }
+    });
+  };
+  map.on('zoomend', toggleLabels);
+
+  const n = k => D[k].features.length;
+  L.control.layers({ 'Satellite (Esri)': sat, 'Topographic': topo, 'OpenStreetMap': osm }, null, { position: 'topleft' }).addTo(map);
+  const layerCtl = L.control.layers(
+    {},
+    { 'District boundary': district, [`Tehsils (${n('tehsils')})`]: tehsils, [`Places / villages (${n('places')})`]: places,
+      [`POIs (${n('pois')})`]: pois, [`Roads (${n('roads')})`]: roads, [`Rivers & streams (${n('rivers')})`]: rivers,
+      [`Buildings (${n('buildings')})`]: buildings, [`Land use (${n('landuse')})`]: landuse, [`Natural areas (${n('natural')})`]: natural,
+      [`Facilities – areas (${n('other_areas')})`]: otherAreas, [`Power lines (${n('power_lines')})`]: power },
+    { collapsed: false }
+  );
+  L.control.scale({ imperial: false }).addTo(map);
+
+  const km = fc => fc.features.reduce((s, f) => s + (+f.properties.length_km || 0), 0);
+  const line = (c, w, dash) => `<svg class="sw"><line x1="0" y1="6" x2="26" y2="6" stroke="${c}" stroke-width="${w}" ${dash ? `stroke-dasharray="${dash}"` : ''}/></svg>`;
+  const box = (c, o = .6) => `<svg class="sw"><rect x="1" y="1" width="24" height="10" fill="${c}" fill-opacity="${o}" stroke="${c}"/></svg>`;
+  const dot = c => `<svg class="sw"><circle cx="13" cy="6" r="5" fill="${c}" stroke="#222"/></svg>`;
+  const legend = L.control({ position: 'bottomleft' });
+  legend.onAdd = () => {
+    const d = L.DomUtil.create('div', 'panel');
+    L.DomEvent.disableScrollPropagation(d);
+    const present = new Set(D.roads.features.map(f => f.properties.highway));
+    const cats = new Set(D.pois.features.map(f => f.properties.category));
+    const lus = new Set(D.landuse.features.map(f => f.properties.type));
+    let h = `<h3>Upper South Waziristan</h3><div class="stats">
+      ${n('roads')} road segments · ${km(D.roads).toFixed(0)} km<br>${n('rivers')} waterways · ${km(D.rivers).toFixed(0)} km<br>
+      ${n('places')} places · ${n('pois')} POIs · ${n('buildings')} buildings</div>`;
+    h += '<h4>Tehsils</h4>' + D.tehsils.features.map(f => `<div>${box(TEH_COLOR[f.properties.tehsil], .4)}${f.properties.tehsil} (${Math.round(f.properties.area_km2)} km²)</div>`).join('');
+    h += '<h4>Roads</h4>';
+    for (const [k, s] of Object.entries(ROAD_STYLE)) if (present.has(k) || (k === 'path' && present.has('footway')))
+      h += `<div>${line(s.color === '#ffffff' ? '#999' : s.color, Math.min(s.weight + 1, 5), s.dash)}${s.label}</div>`;
+    h += `<h4>Water</h4><div>${line('#2b8cbe', 3)}River</div><div>${line('#2b8cbe', 1.5)}Stream</div>`;
+    h += '<h4>POIs</h4>' + [...cats].map(c => `<div>${dot(POI_COLOR[c] || '#666')}${c.replace('_', ' ')}</div>`).join('');
+    h += `<div><svg class="sw"><circle cx="13" cy="6" r="5" fill="#fff" stroke="#000"/></svg>Town / village</div>`;
+    h += '<h4>Land use</h4>' + [...lus].map(c => `<div>${box(LANDUSE_COLOR[c] || '#bbb')}${c}</div>`).join('');
+    h += `<div>${box('#ff9e4a', .9)}Building</div><div>${line('#ffd92f', 2, '10 4 2 4')}Power line</div><div>${line('#ff00ff', 3)}District boundary</div>`;
+    h += `<div style="color:#888;margin-top:6px;font-size:11px">Data © OpenStreetMap contributors (ODbL)</div>`;
+    d.innerHTML = h; return d;
+  };
+  setLevel(1);
+})
+.catch(e => { document.body.insertAdjacentHTML('beforeend', `<p style="position:absolute;top:10px;left:50px;background:#fff;padding:8px;z-index:9999">Failed to load data: ${e}</p>`); });
+</script>
+</body>
+</html>
